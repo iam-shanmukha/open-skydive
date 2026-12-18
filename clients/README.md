@@ -56,7 +56,8 @@ approval or Drive mode. macOS continues to use its native SwiftUI app.
 ## Linux client
 
 ```
-openskydive-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+openskydive-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME|pid:N]
+                  [--yes-drive] [--confirm ask|deny]
 ```
 
 | Part | X11 | Wayland |
@@ -65,7 +66,9 @@ openskydive-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] 
 | Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
+| Drive mode | XTest (refused while the user holds a modifier); needs `--yes-drive`, the user's consent for that run | RemoteDesktop portal; same consent |
+| Confirmations | `--confirm ask`: a zenity question (Allow / Deny, denied after the brain's countdown); the session keeps the connection alive and Esc twice still stops | same |
+| Guide drawing | circle, arrow, highlight, point and clear on a click-through, shaped override-redirect window; fades after 6 s, one Esc clears | none yet (acknowledged as no input) |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 
 Background mode needs a working stop monitor: without one (no XInput2, or a
