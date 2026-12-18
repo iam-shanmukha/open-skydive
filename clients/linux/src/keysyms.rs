@@ -48,6 +48,47 @@ const NAMED: &[(&str, u32)] = &[
     ("volumeup", 0x1008ff13),
 ];
 
+/// Other names the brain's own key table accepts (src/openskydive/act/keys.py
+/// ALIASES), so `press del` or `press pgup` means here what it means on macOS.
+const ALIASES: &[(&str, &str)] = &[
+    ("command", "cmd"),
+    ("meta", "cmd"),
+    ("\u{2318}", "cmd"),
+    ("rightwin", "rightcmd"),
+    ("rightalt", "rightoption"),
+    ("rightctrl", "rightcontrol"),
+    ("opt", "option"),
+    ("\u{2325}", "option"),
+    ("ctl", "control"),
+    ("\u{2303}", "control"),
+    ("\u{21e7}", "shift"),
+    ("ret", "return"),
+    ("\u{21a9}", "return"),
+    ("bksp", "delete"),
+    ("del", "forwarddelete"),
+    ("pgup", "pageup"),
+    ("pgdn", "pagedown"),
+    ("page_up", "pageup"),
+    ("page_down", "pagedown"),
+    ("arrowleft", "left"),
+    ("arrowright", "right"),
+    ("arrowup", "up"),
+    ("arrowdown", "down"),
+    ("spacebar", "space"),
+    ("minus", "-"),
+    ("equal", "="),
+    ("equals", "="),
+    ("comma", ","),
+    ("period", "."),
+    ("slash", "/"),
+    ("backslash", "\\"),
+    ("semicolon", ";"),
+    ("quote", "'"),
+    ("backtick", "`"),
+    ("grave", "`"),
+    ("plus", "+"),
+];
+
 pub const ESCAPE: u32 = 0xff1b;
 
 /// Modifier keysyms: drive input must not start while the user holds one.
@@ -67,7 +108,11 @@ pub fn char_keysym(c: char) -> Option<u32> {
 }
 
 pub fn keysym(key: &str) -> Result<u32, String> {
-    let k = key.to_ascii_lowercase();
+    let lower = key.to_ascii_lowercase();
+    let k = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map_or(lower.as_str(), |(_, name)| *name);
     if let Some((_, sym)) = NAMED.iter().find(|(n, _)| *n == k) {
         return Ok(*sym);
     }
@@ -121,6 +166,49 @@ mod tests {
     fn names_chars_and_buttons() {
         assert_eq!(keysym("Return"), Ok(0xff0d));
         assert_eq!(keysym("delete"), Ok(0xff08), "macOS delete is backspace");
+        // Every alias the brain's own key table accepts (src/openskydive/act/keys.py).
+        for (alias, canonical) in [
+            ("del", "forwarddelete"),
+            ("bksp", "delete"),
+            ("ret", "return"),
+            ("pgup", "pageup"),
+            ("pgdn", "pagedown"),
+            ("page_up", "pageup"),
+            ("page_down", "pagedown"),
+            ("arrowleft", "left"),
+            ("arrowright", "right"),
+            ("arrowup", "up"),
+            ("arrowdown", "down"),
+            ("spacebar", "space"),
+            ("command", "cmd"),
+            ("meta", "cmd"),
+            ("rightwin", "rightcmd"),
+            ("rightalt", "rightoption"),
+            ("rightctrl", "rightcontrol"),
+            ("opt", "option"),
+            ("ctl", "control"),
+            ("minus", "-"),
+            ("equal", "="),
+            ("equals", "="),
+            ("comma", ","),
+            ("period", "."),
+            ("slash", "/"),
+            ("backslash", "\\"),
+            ("semicolon", ";"),
+            ("quote", "'"),
+            ("backtick", "`"),
+            ("grave", "`"),
+            ("plus", "+"),
+            ("⌘", "cmd"),
+            ("⌥", "option"),
+            ("⌃", "control"),
+            ("⇧", "shift"),
+            ("↩", "return"),
+        ] {
+            assert_eq!(keysym(alias), keysym(canonical), "{alias}");
+            assert!(keysym(alias).is_ok(), "{alias}");
+        }
+        assert_eq!(keysym("DEL"), Ok(0xffff), "forward delete, any case");
         assert_eq!(keysym("forwarddelete"), Ok(0xffff));
         assert_eq!(keysym("cmd"), Ok(0xffeb));
         assert_eq!(keysym("f12"), Ok(0xffc9));
