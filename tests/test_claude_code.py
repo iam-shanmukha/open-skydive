@@ -2,6 +2,8 @@ import asyncio
 import json
 import sys
 
+from openskydive.cli import _key_vendor, selected_key_report, serve_notes
+from openskydive.config import Config
 from openskydive.providers import claude_code as cc
 from openskydive.providers import get_provider
 from openskydive.types import Frame, Message
@@ -39,6 +41,15 @@ def test_delta_text():
 def test_vendor_resolves():
     p = get_provider("claudecode:sonnet")
     assert p.name == "claudecode:sonnet" and p.supports_images
+
+
+def test_claude_plan_needs_no_api_key():
+    """The plan signs in through `claude auth login`: no key to set, so no warning that tasks will fail."""
+    for spec in ("claudecode:", "claudecode:sonnet", "claude-code:opus", "claude-plan:haiku"):
+        assert _key_vendor(spec) is None, spec
+    cfg = Config(provider="claudecode:sonnet", decider="local")
+    assert not any("needs" in note for note in serve_notes(cfg))
+    assert selected_key_report(cfg, None, None) == ["Selected model: claudecode:sonnet (needs no key)"]
 
 
 def test_stream_with_fake_cli(tmp_path, monkeypatch):

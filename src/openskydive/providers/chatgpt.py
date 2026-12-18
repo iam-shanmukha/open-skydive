@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..user_group import is_private_group
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "openskydive_commands"
@@ -187,7 +188,8 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin
+    or a group only this user is in, as under umask 002 with user private groups)."""
     if ownership_issue():
         return False
     if os.name == "nt":
@@ -200,7 +202,7 @@ def _safe_owner(path: Path) -> bool:
         return False
     if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
         return False
-    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS
+    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS or is_private_group(st.st_gid)
 
 
 def trusted_executable(path: str | Path) -> str | None:

@@ -213,6 +213,20 @@ def test_codex_others_can_replace_is_refused(tmp_path, what):
     assert chatgpt.trusted_executable(link) == str(link)  # the path found is kept, not its target
 
 
+@posix_only
+def test_a_folder_only_this_users_own_group_can_write_is_trusted(tmp_path, monkeypatch):
+    """umask 002 with a user private group (Debian, Ubuntu, Fedora) leaves
+    ~/.local/bin 0775: group-writable, but by nobody else."""
+    exe = make_exe(tmp_path / "bin/codex")
+    exe.parent.chmod(0o775)
+    if exe.parent.stat().st_gid in chatgpt._TRUSTED_GIDS:
+        pytest.skip("the temporary folder's group is already trusted")
+    monkeypatch.setattr(chatgpt, "is_private_group", lambda gid: True)
+    assert chatgpt.trusted_executable(exe) == str(exe)
+    monkeypatch.setattr(chatgpt, "is_private_group", lambda gid: False)  # a group other people are in
+    assert chatgpt.trusted_executable(exe) is None
+
+
 def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
     work = tmp_path / "work"
     marker = tmp_path / "ran"

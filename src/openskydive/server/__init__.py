@@ -20,6 +20,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..user_group import is_private_group
 from .dispatch import DryRunOnly
 from .session import Session
 
@@ -31,9 +32,11 @@ def socket_path(port):
         return directory / f"control-{port}.json"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.stat()
-    if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
-        # Made earlier under the default umask: others could read it but never
-        # write to it, so nothing can have been planted and tightening is safe.
+    others_can_write = info.st_mode & 0o002 or (info.st_mode & 0o020 and not is_private_group(info.st_gid))
+    if info.st_uid == os.getuid() and info.st_mode & 0o077 and not others_can_write:
+        # Made earlier under the default umask (022, or 002 with a group only
+        # this user is in): others could read it but never write to it, so
+        # nothing can have been planted and tightening is safe.
         directory.chmod(0o700)
         info = directory.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:

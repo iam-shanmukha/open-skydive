@@ -322,6 +322,20 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
     assert "port 8799 is already in use" in capsys.readouterr().err
 
 
+def test_serve_does_not_call_an_error_without_errno_a_busy_port(monkeypatch, capsys):
+    """An OSError with no errno, like the refusal of a group-writable ~/.openskydive,
+    must surface as itself: on Linux and macOS there is no WSAEADDRINUSE to compare with."""
+    import openskydive.server as server
+
+    async def refuse(*args, **kwargs):
+        raise PermissionError("~/.openskydive must be private (0700)")
+
+    monkeypatch.setattr(server, "serve", refuse)
+    with pytest.raises(PermissionError, match="must be private"):
+        main(["serve", "--port", "8799", "--provider", "fake:demo"])
+    assert "already in use" not in capsys.readouterr().err
+
+
 def test_cli_refuses_live_with_scripted_model(capsys):
     assert main(["run", "--live", "--yes-live", "--provider", "fake:demo", "--text", "hi", "--no-tap"]) == 2
     assert "dry-run only" in capsys.readouterr().out

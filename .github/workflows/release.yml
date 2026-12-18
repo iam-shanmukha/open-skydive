@@ -102,7 +102,10 @@ jobs:
 
   appimage:
     name: appimage
-    runs-on: ubuntu-latest
+    # Fixed, not ubuntu-latest: the Rust binaries need the glibc they were linked
+    # against or newer, so the build image sets the oldest Linux the AppImage runs
+    # on. ubuntu-24.04 (glibc 2.39) keeps Ubuntu 24.04 LTS, Debian 13 and later.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

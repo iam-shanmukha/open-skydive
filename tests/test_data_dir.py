@@ -1,7 +1,10 @@
 """~/.openskydive holds the brain's control socket, so it must stay private (0700)."""
 
+import os
+
 import pytest
 
+import openskydive.server as server
 from openskydive.server import socket_path
 from openskydive.tasks import TaskStore
 
@@ -34,9 +37,34 @@ def test_brain_tightens_a_dir_others_could_only_read(home):
 
 
 @pytest.mark.parametrize("unsafe", [0o775, 0o777, 0o757])
-def test_brain_still_refuses_a_dir_others_could_write(home, unsafe):
+def test_brain_still_refuses_a_dir_others_could_write(home, unsafe, monkeypatch):
+    monkeypatch.setattr(server, "is_private_group", lambda gid: False)  # a group other people are in
     (home / ".openskydive").mkdir()
     (home / ".openskydive").chmod(unsafe)
     with pytest.raises(PermissionError):
         socket_path(8765)
     assert mode(home / ".openskydive") == unsafe
+
+
+def test_brain_starts_after_a_command_made_the_dir_under_umask_002(home, monkeypatch):
+    """Debian, Ubuntu and Fedora log users in with umask 002 and a group only they are in.
+    `speech-model install` then makes ~/.openskydive 0775 as a parent of the models
+    folder: group-writable, but by nobody else, so the brain tightens it and starts."""
+    monkeypatch.setattr(server, "is_private_group", lambda gid: True)
+    old = os.umask(0o002)
+    try:
+        (home / ".openskydive" / "models" / "whisper-small").mkdir(parents=True)
+    finally:
+        os.umask(old)
+    assert mode(home / ".openskydive") == 0o775
+    assert socket_path(8765) == home / ".openskydive" / "control-8765.sock"
+    assert mode(home / ".openskydive") == 0o700
+
+
+def test_brain_refuses_a_world_writable_dir_whatever_its_group(home, monkeypatch):
+    monkeypatch.setattr(server, "is_private_group", lambda gid: True)
+    (home / ".openskydive").mkdir()
+    (home / ".openskydive").chmod(0o777)
+    with pytest.raises(PermissionError):
+        socket_path(8765)
+    assert mode(home / ".openskydive") == 0o777
