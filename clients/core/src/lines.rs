@@ -15,11 +15,12 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/openskydive-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Drawing: these clients do not send the `draw` capability, so the brain
+//! sends them only `point` and the four v1 ink lines (`circle X Y R`,
+//! `arrow X1 Y1 X2 Y2`, `highlight X Y W H`, `clear`). They parse to
+//! [`Line::Draw`], never post input, and are drawn by the OS binary's overlay
+//! (acknowledged as no input without one). TODO(draw): the rest of `x-draw`
+//! (labels, cards, ink, answers, `draw.event`) is not implemented here yet.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,10 +87,23 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect, point: nothing is posted.
+    /// say, done, note, task, inspect, `point "text"`: nothing is posted.
     NoInput {
         verb: String,
     },
+    /// Guide's drawing on screen. Posts no input, in any mode.
+    Draw(Mark),
+}
+
+/// A v1 drawing line, in frame pixels (a `#N` element for `point #N`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mark {
+    Circle { x: i64, y: i64, r: i64 },
+    Arrow { x1: i64, y1: i64, x2: i64, y2: i64 },
+    Highlight { x: i64, y: i64, w: i64, h: i64 },
+    Point { x: i64, y: i64 },
+    PointElement { n: u32 },
+    Clear,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,7 +128,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw(_))
     }
 }
 
@@ -335,7 +349,45 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        "circle" => {
+            let (x, y, r) = (int(toks.next())?, int(toks.next())?, int(toks.next())?);
+            if r <= 0 {
+                return Err("circle needs a radius".into());
+            }
+            Line::Draw(Mark::Circle { x, y, r })
+        }
+        "arrow" => Line::Draw(Mark::Arrow {
+            x1: int(toks.next())?,
+            y1: int(toks.next())?,
+            x2: int(toks.next())?,
+            y2: int(toks.next())?,
+        }),
+        "highlight" | "box" => {
+            let (x, y, w, h) = (
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+            );
+            if w <= 0 || h <= 0 {
+                return Err(format!("{verb} needs a width and height"));
+            }
+            Line::Draw(Mark::Highlight { x, y, w, h })
+        }
+        "clear" => Line::Draw(Mark::Clear),
+        "point" => match rest.strip_prefix('#') {
+            Some(n) => Line::Draw(Mark::PointElement {
+                n: tokens(n)
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .ok_or("point #N needs an element number")?,
+            }),
+            None => match (int(toks.next()), int(toks.next())) {
+                (Ok(x), Ok(y)) => Line::Draw(Mark::Point { x, y }),
+                _ => Line::NoInput { verb: verb.into() },
+            },
+        },
+        "inspect" | "say" | "done" | "note" | "task" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
@@ -366,6 +418,51 @@ fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_drawing_lines_post_no_input() {
+        assert_eq!(
+            parse("circle 100 200 30").unwrap(),
+            Line::Draw(Mark::Circle { x: 100, y: 200, r: 30 })
+        );
+        assert_eq!(
+            parse("arrow 1, 2, 3, 4").unwrap(),
+            Line::Draw(Mark::Arrow {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4
+            })
+        );
+        let rect = Line::Draw(Mark::Highlight {
+            x: 10,
+            y: 20,
+            w: 30,
+            h: 40,
+        });
+        assert_eq!(parse("highlight 10 20 30 40").unwrap(), rect);
+        assert_eq!(parse("box 10 20 30 40").unwrap(), rect);
+        assert_eq!(parse("clear").unwrap(), Line::Draw(Mark::Clear));
+        assert_eq!(
+            parse("point 640 360 \"Save\"").unwrap(),
+            Line::Draw(Mark::Point { x: 640, y: 360 })
+        );
+        assert_eq!(parse("point #7").unwrap(), Line::Draw(Mark::PointElement { n: 7 }));
+        assert_eq!(
+            parse("point \"the save button\"").unwrap(),
+            Line::NoInput { verb: "point".into() }
+        );
+        for bad in [
+            "circle 1 2 0",
+            "circle 1 2",
+            "highlight 1 2 0 5",
+            "point #x",
+            "arrow 1 2 3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(!parse("circle 1 2 3").unwrap().posts_input());
+    }
 
     #[test]
     fn parses_the_demo_script_and_elements() {

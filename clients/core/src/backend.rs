@@ -45,6 +45,24 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 
+/// A drawing in global points: a [`crate::lines::Mark`] mapped through its frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Circle { cx: f64, cy: f64, r: f64 },
+    Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Point { x: f64, y: f64 },
+}
+
+/// Guide's drawing layer: shapes above every window that never take input,
+/// fading after a few seconds.
+pub trait Overlay {
+    fn show(&mut self, shape: Shape) -> Result<(), String>;
+    fn clear(&mut self) -> Result<(), String>;
+    /// Let old shapes fade; true while anything is still on screen.
+    fn tick(&mut self) -> bool;
+}
+
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;

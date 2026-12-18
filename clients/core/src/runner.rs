@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, Overlay};
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -171,18 +171,30 @@ pub fn run_with_memory(
     hooks: RunHooks,
     app_note: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    run_with_confirmer(client_name, a, backends, hooks, app_note, None)
+    run_with_extras(client_name, a, backends, hooks, app_note, Extras::default())
 }
 
-/// [`run_with_memory`] with the OS binary's way to ask the user about a
-/// confirmation (used only with `--confirm ask`; without one it is denied).
-pub fn run_with_confirmer(
+/// What an OS binary may add beyond [`RunHooks`].
+#[derive(Default)]
+pub struct Extras {
+    /// How to ask the user about a confirmation (only with `--confirm ask`;
+    /// without one it is denied).
+    pub confirmer: Option<Confirmer>,
+    /// Where Guide's drawings go; without one they are acknowledged only.
+    pub overlay: Option<Box<dyn Overlay>>,
+}
+
+/// How long drawings may stay on screen after the task ended.
+const LINGER: Duration = Duration::from_secs(7);
+
+/// [`run_with_memory`] with the OS binary's [`Extras`].
+pub fn run_with_extras(
     client_name: &str,
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
     app_note: Option<&str>,
-    confirmer: Option<Confirmer>,
+    extras: Extras,
 ) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
@@ -198,8 +210,11 @@ pub fn run_with_confirmer(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
-    if let Some(confirmer) = confirmer {
+    if let Some(confirmer) = extras.confirmer {
         c.set_confirmer(confirmer);
+    }
+    if let Some(overlay) = extras.overlay {
+        c.set_overlay(overlay);
     }
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
@@ -231,6 +246,14 @@ pub fn run_with_confirmer(
             c.capture_once()?;
             last_frame = Instant::now();
         }
+        c.tick_overlay();
+    }
+    // Leave the last drawings up until they fade, as on macOS; Esc clears
+    // them, Esc twice stops.
+    let linger = Instant::now() + LINGER;
+    while ended && !c.stopped() && Instant::now() < linger && c.tick_overlay() {
+        c.poll_user()?;
+        let _ = c.pump(Duration::from_millis(100))?;
     }
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
