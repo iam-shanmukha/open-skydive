@@ -8,6 +8,7 @@ use openskydive_client_core::media;
 use openskydive_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use openskydive_client_core::protocol::*;
 use openskydive_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use openskydive_client_core::session::Question;
 use openskydive_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use openskydive_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -144,6 +145,117 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+fn answered(yes: bool) -> Question {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(yes).unwrap();
+    Question {
+        answer: rx,
+        close: Box::new(|| {}),
+    }
+}
+
+fn confirm_request(id: &str) -> Value {
+    json!({"confirm_id": id, "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60})
+}
+
+#[test]
+fn ask_policy_answers_what_the_user_chose_and_denies_without_a_way_to_ask() {
+    // No confirmer: nobody can be asked, so it is denied.
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    brain.say("confirm.request", confirm_request("k0"));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k0", "approved": false})
+    );
+    // The user's answer is sent back, and the confirmer sees the summary.
+    for (answer, id) in [(true, "k1"), (false, "k2")] {
+        let (mut c, mut brain, _) = session(Mode::DryRun, false);
+        c.cfg.confirm = ConfirmPolicy::Ask;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        c.set_confirmer(Box::new(move |r| {
+            seen.borrow_mut().push(r.summary.clone());
+            answered(answer)
+        }));
+        brain.say("confirm.request", confirm_request(id));
+        c.pump(T).unwrap();
+        assert_eq!(
+            brain.expect("confirm.reply"),
+            json!({"confirm_id": id, "approved": answer})
+        );
+        assert_eq!(*asked.borrow(), vec!["press return (send)".to_string()]);
+    }
+}
+
+#[test]
+fn esc_twice_while_the_question_is_open_denies_stops_and_closes_it() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let feed = pending.clone();
+    c.set_user_monitor(Box::new(move || std::mem::take(&mut *feed.borrow_mut())));
+    let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let was_closed = closed.clone();
+    let (_keep_open, rx) = std::sync::mpsc::channel::<bool>();
+    let mut answer = Some(rx);
+    c.set_confirmer(Box::new(move |_| {
+        // The dialog stays open, and the user presses Esc twice meanwhile.
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        pending.borrow_mut().extend([esc(1.0), esc(1.3)]);
+        let closed = closed.clone();
+        Question {
+            answer: answer.take().unwrap(),
+            close: Box::new(move || closed.set(true)),
+        }
+    }));
+    brain.say("confirm.request", confirm_request("k3"));
+    c.pump(T).unwrap();
+    let mut reply = None;
+    for _ in 0..4 {
+        let (kind, data) = brain.next();
+        if kind == "confirm.reply" {
+            reply = Some(data);
+            break;
+        }
+    }
+    assert_eq!(reply, Some(json!({"confirm_id": "k3", "approved": false})));
+    assert!(c.stopped());
+    assert!(was_closed.get(), "the open dialog is closed");
+}
+
+#[test]
+fn the_session_keeps_reading_the_brain_while_the_user_decides() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    c.set_confirmer(Box::new(|_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150)); // the user reads the dialog
+            let _ = tx.send(true);
+        });
+        Question {
+            answer: rx,
+            close: Box::new(|| {}),
+        }
+    }));
+    brain.say("confirm.request", confirm_request("k4"));
+    brain.say("say", json!({"text": "sent while you decide"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k4", "approved": true})
+    );
+    assert!(c.said.is_empty(), "handled after the answer, in order");
+    c.pump(T).unwrap();
+    assert_eq!(c.said, vec!["sent while you decide".to_string()]);
 }
 
 #[test]

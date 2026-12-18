@@ -6,6 +6,7 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -49,6 +50,18 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// A question put to the user (an OS dialog), answered later. The session
+/// keeps the brain connection alive and watches for Esc twice while it waits.
+pub struct Question {
+    /// true approves; a dropped sender denies.
+    pub answer: Receiver<bool>,
+    /// Close the question unanswered (Esc twice, or the brain stopped waiting).
+    pub close: Box<dyn FnOnce()>,
+}
+
+/// Puts one `confirm.request` to the user. Used only with [`ConfirmPolicy::Ask`].
+pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> Question>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -67,11 +80,15 @@ pub struct Client<T: Transport> {
     table_serial: u32,
     arbiter: InputArbiter,
     in_flight: Vec<String>,
+    /// Brain messages that arrived while a confirmation was open, handled next.
+    backlog: VecDeque<String>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// How to ask the user about a confirmation (`ConfirmPolicy::Ask`).
+    confirmer: Option<Confirmer>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -97,8 +114,10 @@ impl<T: Transport> Client<T> {
             table_serial: 0,
             arbiter: InputArbiter::new(),
             in_flight: Vec::new(),
+            backlog: VecDeque::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -272,10 +291,13 @@ impl<T: Transport> Client<T> {
 
     /// Receive and handle at most one message.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
-        let text = match self.t.recv(timeout)? {
-            None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
-            Some(Incoming::Text(t)) => t,
+        let text = match self.backlog.pop_front() {
+            Some(t) => t,
+            None => match self.t.recv(timeout)? {
+                None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+                Some(Incoming::Closed) => return Err("brain closed the session".into()),
+                Some(Incoming::Text(t)) => t,
+            },
         };
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
@@ -313,7 +335,16 @@ impl<T: Transport> Client<T> {
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && match self.cfg.confirm {
+                        ConfirmPolicy::Approve => true,
+                        ConfirmPolicy::Deny => false,
+                        ConfirmPolicy::Ask => match self.confirmer.as_mut().map(|ask| ask(r)) {
+                            Some(question) => self.wait_for_answer(question, r.countdown_s)?,
+                            None => false,
+                        },
+                    };
+                let approved = approved && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -449,6 +480,47 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// How to ask the user about confirmations under [`ConfirmPolicy::Ask`].
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// Wait for the user's answer without blocking the session: keep reading
+    /// the brain (so the WebSocket keeps answering pings; anything it sends is
+    /// handled after), and drain the user's input with no batch in flight, so
+    /// clicks on the dialog are not a takeover and Esc twice still stops
+    /// everything. Denied when stopped or after `countdown_s`.
+    fn wait_for_answer(&mut self, question: Question, countdown_s: f64) -> Result<bool, String> {
+        let limit = if countdown_s.is_finite() {
+            countdown_s.clamp(1.0, 300.0)
+        } else {
+            60.0
+        };
+        let deadline = Instant::now() + Duration::from_secs_f64(limit);
+        let answer = loop {
+            self.poll_user()?;
+            if self.stopped || Instant::now() >= deadline {
+                (question.close)();
+                break false;
+            }
+            match question.answer.try_recv() {
+                Ok(yes) => break yes,
+                Err(TryRecvError::Disconnected) => break false,
+                Err(TryRecvError::Empty) => {}
+            }
+            match self.t.recv(Duration::from_millis(50))? {
+                Some(Incoming::Text(t)) => self.backlog.push_back(t),
+                Some(Incoming::Closed) => {
+                    (question.close)();
+                    return Err("brain closed the session".into());
+                }
+                None | Some(Incoming::Binary(_)) => {}
+            }
+        };
+        self.poll_user()?;
+        Ok(answer && !self.stopped)
     }
 
     /// Feed everything the user did since the last poll to the session.

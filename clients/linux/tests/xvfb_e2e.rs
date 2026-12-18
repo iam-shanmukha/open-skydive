@@ -222,6 +222,8 @@ fn xvfb_end_to_end() {
             private: Some("openskydive-fixture".into()),
             fake: false,
             seconds: 20,
+            drive_consent: false,
+            confirm: openskydive_client_core::safety::ConfirmPolicy::Deny,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = openskydive_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();

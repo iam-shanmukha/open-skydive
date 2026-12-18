@@ -46,6 +46,8 @@ enum RunMode {
     DryRun,
     Background,
     Guide,
+    /// Real pointer and keyboard (Linux only): consent is asked for each run.
+    Drive,
 }
 
 impl RunMode {
@@ -54,6 +56,7 @@ impl RunMode {
             Self::DryRun => "Dry run",
             Self::Background => "Background · one app",
             Self::Guide => "Guide",
+            Self::Drive => "Drive · mouse and keyboard",
         }
     }
 
@@ -62,8 +65,32 @@ impl RunMode {
             Self::DryRun => "dry-run",
             Self::Background => "background",
             Self::Guide => "guide",
+            Self::Drive => "drive",
         }
     }
+
+    /// The modes this OS's client runs. Drive needs the Linux client's
+    /// XTest or RemoteDesktop input and its stop monitor.
+    fn available() -> &'static [RunMode] {
+        if cfg!(target_os = "linux") {
+            &[Self::DryRun, Self::Background, Self::Guide, Self::Drive]
+        } else {
+            &[Self::DryRun, Self::Background, Self::Guide]
+        }
+    }
+}
+
+/// Extra client arguments for a run the user started from this window: the
+/// drive consent they just gave, and on Linux, risky steps asked in a dialog.
+fn consent_args(mode: RunMode) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if mode == RunMode::Drive {
+        args.push("--yes-drive");
+    }
+    if cfg!(target_os = "linux") {
+        args.extend(["--confirm", "ask"]);
+    }
+    args
 }
 
 impl DesktopApp {
@@ -170,6 +197,7 @@ impl DesktopApp {
                 .arg("300")
                 .arg("--text")
                 .arg(task)
+                .args(consent_args(mode))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if !target.is_empty() {
@@ -298,9 +326,9 @@ impl eframe::App for DesktopApp {
                 egui::ComboBox::from_id_salt("run-mode")
                     .selected_text(self.mode.label())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.mode, RunMode::DryRun, RunMode::DryRun.label());
-                        ui.selectable_value(&mut self.mode, RunMode::Background, RunMode::Background.label());
-                        ui.selectable_value(&mut self.mode, RunMode::Guide, RunMode::Guide.label());
+                        for mode in RunMode::available() {
+                            ui.selectable_value(&mut self.mode, *mode, mode.label());
+                        }
                     });
             });
             if self.mode == RunMode::Background {
@@ -351,9 +379,19 @@ impl eframe::App for DesktopApp {
                     ui.label(accessibility);
                     ui.label("The configured model provider may receive that information. Sharing lasts until this run ends.");
                     ui.label("This desktop client connects to a local brain only. Press Esc twice or Stop to end the run.");
-                    ui.label("Risky steps that need confirmation are denied.");
+                    if self.mode == RunMode::Drive {
+                        ui.add_space(4.0);
+                        ui.strong("Drive mode moves your mouse and types on your keyboard for this run.");
+                        ui.label("Touching the mouse or keyboard pauses it. Press Esc twice to stop everything.");
+                    }
+                    if cfg!(target_os = "linux") {
+                        ui.label("Risky steps (sending, deleting, paying, credentials) ask you first in a dialog.");
+                    } else {
+                        ui.label("Risky steps that need confirmation are denied.");
+                    }
+                    let start_label = if self.mode == RunMode::Drive { "Allow control and start" } else { "Share and start" };
                     ui.horizontal(|ui| {
-                        (ui.button("Share and start").clicked(), ui.button("Cancel").clicked())
+                        (ui.button(start_label).clicked(), ui.button("Cancel").clicked())
                     }).inner
                 });
                 let (start, cancel) = response.inner;
@@ -368,7 +406,12 @@ impl eframe::App for DesktopApp {
             ui.add_space(10.0);
             egui::CollapsingHeader::new("Safety and setup").default_open(true).show(ui, |ui| {
                 ui.label("Dry run and Guide never type or click. Background mode is limited to the selected app.");
-                ui.label("This client denies actions that need a confirmation. The task output will say when a step was denied.");
+                if cfg!(target_os = "linux") {
+                    ui.label("Drive mode uses your real mouse and keyboard, only after you allow it for that run.");
+                    ui.label("Steps that need a confirmation ask you in a dialog; no answer within a minute means no.");
+                } else {
+                    ui.label("This client denies actions that need a confirmation. The task output will say when a step was denied.");
+                }
                 ui.label("The brain uses your configured provider and keys. Configure them in config.toml or the environment before running tasks.");
                 if cfg!(target_os = "linux") {
                     ui.label("Linux desktop windows require X11 or a Wayland compositor with the eframe runtime libraries installed.");
@@ -496,4 +539,22 @@ fn bundled_brain_command() -> Option<(PathBuf, Vec<String>)> {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn bundled_brain_command() -> Option<(PathBuf, Vec<String>)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_consent_is_passed_only_for_a_drive_run() {
+        assert!(consent_args(RunMode::Drive).contains(&"--yes-drive"));
+        for mode in [RunMode::DryRun, RunMode::Background, RunMode::Guide] {
+            assert!(!consent_args(mode).contains(&"--yes-drive"));
+        }
+        assert_eq!(
+            RunMode::available().contains(&RunMode::Drive),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(consent_args(RunMode::Guide).contains(&"ask"), cfg!(target_os = "linux"));
+    }
 }
