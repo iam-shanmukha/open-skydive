@@ -3,12 +3,15 @@
 //! ```text
 //! openskydive-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--yes-drive] [--confirm ask|deny]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. Confirmations are denied unless `--confirm ask` and the OS binary
+//! can ask the user. Drive mode needs `--yes-drive`, the user's consent for
+//! this run, and runs on Linux only for now.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +19,8 @@ use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::safety::ConfirmPolicy;
+use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::WsTransport;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +31,11 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// `--yes-drive`: the user consents to drive mode (real pointer and
+    /// keyboard) for this run.
+    pub drive_consent: bool,
+    /// `--confirm ask|deny`: what to answer the brain's confirmations.
+    pub confirm: ConfirmPolicy,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +46,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        drive_consent: false,
+        confirm: ConfirmPolicy::Deny,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,26 +59,40 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--yes-drive" => a.drive_consent = true,
+            "--confirm" => {
+                a.confirm = match value()?.as_str() {
+                    "ask" => ConfirmPolicy::Ask,
+                    "deny" => ConfirmPolicy::Deny,
+                    _ => return Err("confirm is ask or deny".into()),
+                }
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
+    // TODO(drive): on Windows, drive stays refused until (1) a consent flow
+    // exists and (2) the drive fixes from the #55 review have run on a real Windows
     // desktop: held keys left out of the modifier guard and released on Esc
     // twice, takeover, a cut-short SendInput and exit (plan::Held,
     // Input::release_all, Client's Drop); takeover firing while a batch runs
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // On Linux the same guards run against XTest and XInput2 (or the
+    // RemoteDesktop and GlobalShortcuts portals), and the consent is
+    // `--yes-drive`, which the desktop task window passes only after the user
+    // allowed control for that run.
+    if a.mode == Mode::Drive && cfg!(target_os = "windows") {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    }
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode moves your pointer and types: pass --yes-drive to allow it for this run".into());
     }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes-drive] [--confirm ask|deny]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -146,8 +171,23 @@ pub fn run_with_memory(
     hooks: RunHooks,
     app_note: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    run_with_confirmer(client_name, a, backends, hooks, app_note, None)
+}
+
+/// [`run_with_memory`] with the OS binary's way to ask the user about a
+/// confirmation (used only with `--confirm ask`; without one it is denied).
+pub fn run_with_confirmer(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    app_note: Option<&str>,
+    confirmer: Option<Confirmer>,
+) -> Result<Vec<String>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && a.drive_consent;
+    cfg.confirm = a.confirm;
     if let Some(name) = &a.private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -158,6 +198,9 @@ pub fn run_with_memory(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = confirmer {
+        c.set_confirmer(confirmer);
+    }
     let created = c.start(Duration::from_secs(5))?;
     let mut out = vec![format!("session {} with {}", created.session, created.brain)];
     if let (Some(app), Some(note)) = (&a.private, app_note) {
@@ -221,13 +264,24 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_needs_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
-            (a.mode, a.fake, a.brain.as_str()),
-            (Mode::DryRun, true, DEFAULT_BRAIN_URL)
+            (a.mode, a.fake, a.brain.as_str(), a.drive_consent, a.confirm),
+            (Mode::DryRun, true, DEFAULT_BRAIN_URL, false, ConfirmPolicy::Deny)
         );
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args(&s(&["--mode", "drive", "--yes-drive"]));
+        if cfg!(target_os = "windows") {
+            assert!(drive.is_err(), "Windows drive waits for its consent flow");
+        } else {
+            assert!(drive.unwrap().drive_consent);
+        }
+        assert_eq!(
+            parse_args(&s(&["--confirm", "ask"])).unwrap().confirm,
+            ConfirmPolicy::Ask
+        );
+        assert!(parse_args(&s(&["--confirm", "always"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

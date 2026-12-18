@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod confirm;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -53,6 +54,7 @@ use openskydive_client_core::fakes;
 use openskydive_client_core::privacy::TargetBinding;
 use openskydive_client_core::protocol::Mode;
 use openskydive_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use openskydive_client_core::safety::ConfirmPolicy;
 use openskydive_client_core::session::UserMonitor;
 
 use crate::monitor::ChannelMonitor;
@@ -65,8 +67,13 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let control = if a.mode == Mode::Drive {
+        " Drive mode moves your pointer and types on your keyboard; touching either pauses it."
+    } else {
+        ""
+    };
     format!(
-        "OpenSkydive is sharing {what} with the brain at {} until this run ends. \
+        "OpenSkydive is sharing {what} with the brain at {} until this run ends.{control} \
          Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
         a.brain
     )
@@ -101,7 +108,10 @@ pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
     };
-    runner::run_with(CLIENT_NAME, a, real.backends, hooks)
+    // `--confirm ask`: risky steps ask the user in a dialog, as on macOS.
+    let confirmer: Option<openskydive_client_core::session::Confirmer> =
+        (a.confirm == ConfirmPolicy::Ask).then(|| Box::new(confirm::ask_with_zenity) as _);
+    runner::run_with_confirmer(CLIENT_NAME, a, real.backends, hooks, None, confirmer)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -297,6 +307,14 @@ mod tests {
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
+        assert!(!disclosure(&full).contains("Drive mode"));
+        let drive = runner::parse_args(&["--mode", "drive", "--yes-drive"].map(String::from)).unwrap();
+        assert!(disclosure(&drive).contains("moves your pointer and types"));
+        assert!(
+            require_monitor(Mode::Drive, None)
+                .unwrap_err()
+                .contains("stop the agent")
+        );
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(require_monitor(Mode::DryRun, None).is_ok());
         assert!(require_monitor(Mode::Guide, None).is_ok());
