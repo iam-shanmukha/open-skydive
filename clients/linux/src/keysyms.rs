@@ -94,6 +94,32 @@ pub const ESCAPE: u32 = 0xff1b;
 /// Modifier keysyms: drive input must not start while the user holds one.
 pub const MODIFIERS: [u32; 8] = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec];
 
+/// Plain name of a modifier keysym, for messages.
+pub fn modifier_name(sym: u32) -> &'static str {
+    match sym {
+        0xffe1 | 0xffe2 => "shift",
+        0xffe3 | 0xffe4 => "control",
+        0xffe9 | 0xffea => "alt",
+        0xffeb | 0xffec => "super",
+        _ => "a modifier",
+    }
+}
+
+/// Modifiers the user holds: down on the core keyboard (every keyboard
+/// together) but not on the agent's own XTest keyboard. `modifiers` pairs a
+/// modifier keysym with one of its keycodes; key maps are X's 32-byte
+/// bitmaps (bit `code % 8` of byte `code / 8`).
+pub fn user_held(core: &[u8; 32], agent: &[u8; 32], modifiers: &[(u32, u8)]) -> Vec<u32> {
+    let down = |map: &[u8; 32], code: u8| map[(code / 8) as usize] & (1 << (code % 8)) != 0;
+    let mut out: Vec<u32> = modifiers
+        .iter()
+        .filter(|(_, code)| down(core, *code) && !down(agent, *code))
+        .map(|(sym, _)| *sym)
+        .collect();
+    out.dedup();
+    out
+}
+
 /// A keysym for one character: Latin-1 maps to itself, the rest of Unicode
 /// to 0x0100_0000 + code point (the X convention).
 pub fn char_keysym(c: char) -> Option<u32> {
@@ -161,6 +187,34 @@ pub fn evdev_button(b: Button) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_modifiers_the_agent_did_not_press_count_as_the_users() {
+        let map = |codes: &[u8]| {
+            let mut m = [0u8; 32];
+            for c in codes {
+                m[(*c / 8) as usize] |= 1 << (c % 8);
+            }
+            m
+        };
+        let mods = [(0xffe1, 50), (0xffe1, 62), (0xffe3, 37), (0xffeb, 133)];
+        assert!(user_held(&map(&[]), &map(&[]), &mods).is_empty());
+        assert!(
+            user_held(&map(&[38, 39]), &map(&[]), &mods).is_empty(),
+            "letters are not modifiers"
+        );
+        // The agent's own Shift (typing '*' or a capital) is not the user's.
+        assert!(user_held(&map(&[50]), &map(&[50]), &mods).is_empty());
+        assert_eq!(user_held(&map(&[50, 133]), &map(&[50]), &mods), vec![0xffeb]);
+        assert_eq!(user_held(&map(&[37]), &map(&[]), &mods), vec![0xffe3]);
+        assert_eq!(
+            user_held(&map(&[50, 62]), &map(&[]), &mods),
+            vec![0xffe1],
+            "one name per modifier"
+        );
+        assert_eq!(modifier_name(0xffeb), "super");
+        assert_eq!(modifier_name(0xffe2), "shift");
+    }
 
     #[test]
     fn names_chars_and_buttons() {
