@@ -34,6 +34,7 @@ pub mod display;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
+pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -85,6 +86,8 @@ pub struct Real {
     pub backends: Backends,
     pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
+    /// Guide's drawing layer (X11 only; None when it could not start).
+    pub overlay: Option<Box<dyn openskydive_client_core::backend::Overlay>>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -108,10 +111,12 @@ pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
     };
-    // `--confirm ask`: risky steps ask the user in a dialog, as on macOS.
-    let confirmer: Option<openskydive_client_core::session::Confirmer> =
-        (a.confirm == ConfirmPolicy::Ask).then(|| Box::new(confirm::ask_with_zenity) as _);
-    runner::run_with_confirmer(CLIENT_NAME, a, real.backends, hooks, None, confirmer)
+    let extras = runner::Extras {
+        // `--confirm ask`: risky steps ask the user in a dialog, as on macOS.
+        confirmer: (a.confirm == ConfirmPolicy::Ask).then(|| Box::new(confirm::ask_with_zenity) as _),
+        overlay: real.overlay,
+    };
+    runner::run_with_extras(CLIENT_NAME, a, real.backends, hooks, None, extras)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -223,6 +228,13 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 let monitor = x11::start_monitor(tx).ok().map(|_| monitor);
+                let overlay = match crate::overlay::X11Overlay::new() {
+                    Ok(o) => Some(Box::new(o) as Box<dyn openskydive_client_core::backend::Overlay>),
+                    Err(err) => {
+                        eprintln!("no drawing overlay: {err}");
+                        None
+                    }
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -233,6 +245,7 @@ mod linux {
                     },
                     target,
                     monitor,
+                    overlay,
                 })
             }
             DisplayServer::Wayland => {
@@ -261,6 +274,7 @@ mod linux {
                     },
                     target,
                     monitor,
+                    overlay: None,
                 })
             }
         }
