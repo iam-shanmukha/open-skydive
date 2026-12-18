@@ -1324,6 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("install", "remove"):
         sp = speech_sub.add_parser(action)
         sp.add_argument("model", nargs="?", default="parakeet:v3")
+    speech.set_defaults(func=cmd_speech_model)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # openskydive update check|download (design: src/openskydive/update.py)
