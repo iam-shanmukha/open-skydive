@@ -189,6 +189,13 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Something the user said to a hands-free listener, already transcribed.
+    /// The brain never refuses it as busy: "stop" stops the task, anything
+    /// else steers the running task or starts once the turn is free.
+    pub fn send_spoken(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "spoken": true }))
+    }
+
     /// Send private planner context supplied by the local client. App-scoped
     /// notes are never sent unless the client has a Private-mode target.
     pub fn set_memory(&mut self, text: &str) -> Result<(), String> {

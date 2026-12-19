@@ -214,3 +214,69 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
     assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
 }
+
+#[test]
+fn the_runner_keeps_one_session_for_spoken_requests_until_stdin_closes() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let Some(b) = brain() else { return };
+    let args: Vec<String> = ["--fake", "--brain", &b.url, "--stdin"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let a = openskydive_client_core::runner::parse_args(&args).unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (tx, rx) = mpsc::channel();
+    // Two requests, the second after the first ended: one session, two tasks.
+    let seen = lines.clone();
+    let speaker = std::thread::spawn(move || {
+        let done = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|l| l.split(' ').nth(2) == Some("done"))
+                    .count()
+                    >= n
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        tx.send("show me a dry run".to_string()).unwrap();
+        let first = done(1);
+        tx.send("show me a dry run".to_string()).unwrap();
+        let second = done(2);
+        drop(tx); // stdin closes: the listener ends
+        (first, second)
+    });
+    let sink = lines.clone();
+    let extras = openskydive_client_core::runner::Extras {
+        requests: Some(rx),
+        report: Some(Box::new(move |l: &str| sink.lock().unwrap().push(l.to_string()))),
+        ..Default::default()
+    };
+    let hooks = openskydive_client_core::runner::RunHooks {
+        target: openskydive_client_core::runner::FAKE_TARGET,
+        user_events: Box::new(Vec::new),
+    };
+    let out = openskydive_client_core::runner::run_with_extras(
+        "openskydive-test/0.1",
+        &a,
+        fakes::backends(None).0,
+        hooks,
+        None,
+        extras,
+    )
+    .unwrap();
+    assert_eq!(speaker.join().unwrap(), (true, true), "{:?}", lines.lock().unwrap());
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines[0], "ready");
+    assert!(lines.iter().any(|l| l.starts_with("say: ")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("busy")), "{lines:?}");
+    assert!(out[0].starts_with("session s_"), "{out:?}");
+    assert!(!out.iter().any(|l| l.starts_with("stopped")), "{out:?}");
+}

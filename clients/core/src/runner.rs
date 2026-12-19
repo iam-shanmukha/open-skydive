@@ -3,7 +3,7 @@
 //! ```text
 //! openskydive-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
-//!                  [--yes-drive] [--confirm ask|deny]
+//!                  [--yes-drive] [--confirm ask|deny] [--stdin]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -12,7 +12,14 @@
 //! exist. Confirmations are denied unless `--confirm ask` and the OS binary
 //! can ask the user. Drive mode needs `--yes-drive`, the user's consent for
 //! this run, and runs on Linux only for now.
+//!
+//! `--stdin` is for a hands-free listener: one session stays open, each line on
+//! standard input is something the user said (already transcribed), and what
+//! happens is printed as it happens (see [`listen`]). It ends when standard
+//! input closes or the user presses Esc twice.
 
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backends, Overlay};
@@ -21,7 +28,7 @@ use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
-use crate::transport::WsTransport;
+use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -36,6 +43,8 @@ pub struct Args {
     pub drive_consent: bool,
     /// `--confirm ask|deny`: what to answer the brain's confirmations.
     pub confirm: ConfirmPolicy,
+    /// `--stdin`: hands-free voice, one spoken request per line (see [`listen`]).
+    pub stdin: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -48,6 +57,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         drive_consent: false,
         confirm: ConfirmPolicy::Deny,
+        stdin: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -60,6 +70,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes-drive" => a.drive_consent = true,
+            "--stdin" => a.stdin = true,
             "--confirm" => {
                 a.confirm = match value()?.as_str() {
                     "ask" => ConfirmPolicy::Ask,
@@ -92,7 +103,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes-drive] [--confirm ask|deny]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes-drive] [--confirm ask|deny] [--stdin]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -174,6 +185,9 @@ pub fn run_with_memory(
     run_with_extras(client_name, a, backends, hooks, app_note, Extras::default())
 }
 
+/// Where [`listen`] reports its lines.
+pub type Report = Box<dyn FnMut(&str)>;
+
 /// What an OS binary may add beyond [`RunHooks`].
 #[derive(Default)]
 pub struct Extras {
@@ -182,6 +196,10 @@ pub struct Extras {
     pub confirmer: Option<Confirmer>,
     /// Where Guide's drawings go; without one they are acknowledged only.
     pub overlay: Option<Box<dyn Overlay>>,
+    /// With `--stdin`: the spoken requests. None reads standard input.
+    pub requests: Option<Receiver<String>>,
+    /// With `--stdin`: where [`listen`] reports. None prints to standard output.
+    pub report: Option<Report>,
 }
 
 /// How long drawings may stay on screen after the task ended.
@@ -225,6 +243,18 @@ pub fn run_with_extras(
     c.capture_once()?;
     if let Some(text) = &a.text {
         c.send_text(text)?;
+    }
+    if a.stdin {
+        let mut report = extras.report.unwrap_or_else(|| Box::new(|l: &str| println!("{l}")));
+        listen(&mut c, extras.requests.unwrap_or_else(stdin_lines), &mut *report)?;
+        let released = c.release_input();
+        if c.stopped() {
+            out.push("stopped: Esc pressed twice".into());
+        }
+        if !released.is_empty() {
+            out.push(format!("released: {}", released.join(", ")));
+        }
+        return Ok(out);
     }
     let deadline = Instant::now() + Duration::from_secs(a.seconds);
     let mut last_frame = Instant::now();
@@ -278,6 +308,75 @@ pub fn run_with_extras(
     Ok(out)
 }
 
+/// Standard input, one line per message, read on its own thread.
+fn stdin_lines() -> Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// `--stdin`: keep the session open and send each request as spoken until
+/// `requests` closes or the user presses Esc twice. Prints, one line each, as
+/// it happens: `ready`, then `task <id> <state> <title>`, `say: <text>` and
+/// `error <code>: <message>`. Frames go to the brain only while a task is
+/// active and just before each request, never while idle.
+pub fn listen<T: Transport>(
+    c: &mut Client<T>,
+    requests: Receiver<String>,
+    report: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    report("ready");
+    let mut tasks: HashMap<String, String> = HashMap::new();
+    let mut said = c.said.len();
+    let mut last_frame = Instant::now();
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        match requests.try_recv() {
+            Ok(text) if !text.trim().is_empty() => {
+                c.capture_once()?; // the brain plans on the screen as it is now
+                last_frame = Instant::now();
+                c.send_spoken(text.trim())?;
+            }
+            Ok(_) | Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Ok(()),
+        }
+        match c.pump(Duration::from_millis(100))? {
+            Some(BrainEvent::TaskUpdated(t)) => {
+                let id = t.task_id.to_string();
+                if tasks.get(&id) != Some(&t.state) {
+                    report(&format!("task {id} {} {}", t.state, t.title));
+                }
+                tasks.insert(id, t.state);
+            }
+            Some(BrainEvent::Error(e)) => report(&format!("error {}: {}", e.code, e.message)),
+            _ => {}
+        }
+        for s in &c.said[said..] {
+            report(&format!("say: {s}"));
+        }
+        said = c.said.len();
+        if c.stopped() {
+            return Ok(()); // Esc twice while a batch ran
+        }
+        let busy = tasks.values().any(|s| s == "active");
+        if busy && last_frame.elapsed() >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = Instant::now();
+        }
+        c.tick_overlay();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +406,8 @@ mod tests {
         assert!(parse_args(&s(&["--confirm", "always"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        assert!(parse_args(&s(&["--stdin"])).unwrap().stdin);
+        assert!(!parse_args(&s(&[])).unwrap().stdin);
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
                 .unwrap()

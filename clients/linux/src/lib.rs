@@ -115,6 +115,9 @@ pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
         // `--confirm ask`: risky steps ask the user in a dialog, as on macOS.
         confirmer: (a.confirm == ConfirmPolicy::Ask).then(|| Box::new(confirm::ask_with_zenity) as _),
         overlay: real.overlay,
+        // `--stdin` reads standard input and reports on standard output.
+        requests: None,
+        report: None,
     };
     runner::run_with_extras(CLIENT_NAME, a, real.backends, hooks, None, extras)
 }
