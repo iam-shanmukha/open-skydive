@@ -1323,6 +1323,24 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("install", "remove"):
         sp = speech_sub.add_parser(action)
         sp.add_argument("model", nargs="?", default="parakeet:v3")
+    lis = sub.add_parser(
+        "listen",
+        help="Linux: hands-free voice; always listening, steer a task by talking while it runs (Esc twice stops)",
+    )
+    lis.add_argument("--wake", default="jarvis", help="wake word that starts a request (default: jarvis)")
+    lis.add_argument("--no-wake", action="store_true", help="treat everything heard as a request")
+    lis.add_argument("--stt", default="parakeet:v3", help="speech-to-text model (default: on-device parakeet:v3)")
+    lis.add_argument(
+        "--mode",
+        choices=["drive", "guide", "dry-run"],
+        default="drive",
+        help="drive moves your pointer and types (starting it is your consent); default drive",
+    )
+    lis.add_argument("--client", help="Linux client command (default: ~/Applications/OpenSkydive.AppImage client)")
+    lis.add_argument("--brain", help="brain URL (default: the client's, ws://127.0.0.1:8765/v1/session)")
+    lis.add_argument("--toggle", action="store_true", help="stop the running listener instead, if there is one")
+    lis.add_argument("--wav", help="a 16-bit mono WAV file instead of the microphone (for testing)")
+    lis.set_defaults(func=cmd_listen)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # openskydive update check|download (design: src/openskydive/update.py)
@@ -1479,6 +1497,12 @@ def cmd_mcp(args):
     from .mcp import run
 
     run(args.http)
+
+
+def cmd_listen(args) -> int:
+    from .audio import listen
+
+    return listen.main(args, _config_from_args(args))
 
 
 def cmd_speech_model(args) -> int:

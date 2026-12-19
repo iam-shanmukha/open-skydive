@@ -57,7 +57,7 @@ approval or Drive mode. macOS continues to use its native SwiftUI app.
 
 ```
 openskydive-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME|pid:N]
-                  [--yes-drive] [--confirm ask|deny]
+                  [--yes-drive] [--confirm ask|deny] [--stdin]
 ```
 
 | Part | X11 | Wayland |
@@ -79,6 +79,35 @@ Portal calls time out (10 s for a call, 120 s for a dialog answer).
 AT-SPI application name; two running instances are refused (use `pid:N`).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
+
+### Hands-free voice (`openskydive listen`)
+
+`openskydive listen` keeps the microphone open and acts on what you say,
+including while a task runs:
+
+```
+openskydive listen [--wake jarvis | --no-wake] [--stt parakeet:v3] [--mode drive|guide|dry-run] [--toggle]
+```
+
+- Speech is cut at pauses (energy VAD, 0.5 s of silence) and transcribed on
+  this computer (`parakeet:v3` by default, about 0.1 to 0.3 s on a laptop CPU).
+  Audio never leaves the machine; only accepted requests go to the brain as text.
+- A request starts with the wake word ("Jarvis, open the downloads folder", or
+  "Jarvis" and then the request). While a task runs, and for 8 s after a request
+  or a task, no wake word is needed.
+- It runs one client session with `--stdin`: each line is sent as
+  `input.text.append` with `spoken: true`. The brain never refuses spoken text
+  as busy: "stop" stops the task, anything else said while the planner runs
+  becomes part of the task (the batch in progress stops at its next command and
+  the model re-plans), and otherwise it starts once the turn is free.
+- What the agent says, and each task's end, arrive as desktop notifications.
+- Drive mode is the default: starting the listener is the consent. Touching the
+  mouse or keyboard pauses it; Esc twice stops the task and ends listening;
+  `--toggle` ends a running listener (bind it to a shortcut to switch it on and off).
+
+In `--stdin` mode the client prints, as it happens, `ready`, `task <id> <state> <title>`,
+`say: <text>` and `error <code>: <message>`, and frames go to the brain only
+while a task is active or just before a request.
 
 ### GNOME Wayland runtime smoke
 
