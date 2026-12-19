@@ -229,6 +229,7 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.transcript: list[str] = []
+        self.unread_steer: list[str] = []  # see steer()
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
@@ -268,6 +269,21 @@ class Brain:
         """Called from the input monitor (any thread) when the user takes over."""
         self.interrupted.set()
         self._log("interrupt", reason=reason)
+
+    def steer(self, text: str) -> None:
+        """Hands-free voice: the user spoke again while this task runs. It
+        corrects or adds to the task, so it becomes part of it, and the batch
+        in progress stops at its next command so the model re-plans with it.
+        `unread_steer` holds what no planner request has seen yet: if the task
+        ends first, the session starts it as the next task."""
+        self.transcript.append(text)
+        self.unread_steer.append(text)
+        self.task = f"{self.task}\nThen the user said: {text}"
+        self.feedback.append(
+            f"The user just said: {text!r}. It corrects or adds to the task; re-plan from the current "
+            "screen. If it is a separate request, finish the current one first, then do it."
+        )
+        self.interrupt("user spoke")
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -757,6 +773,7 @@ class Brain:
         # Private hints (the user's memory) reach the model but never the run log.
         logged = build_context(**{**parts, "hints": [h for h in self.hints if h not in self.private_hints]})
         self.feedback = []
+        self.unread_steer = []  # this request carries the task with them
         images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(

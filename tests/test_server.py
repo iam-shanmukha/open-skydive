@@ -646,3 +646,119 @@ def test_push_to_talk_over_the_cap_says_so_and_sends_nothing(monkeypatch):
 
     asyncio.run(run())
     assert sent == []
+
+
+# ------------------------------------------------------------ hands-free voice
+class SteerablePlanner(FakeProvider):
+    """First turn: one click, then waits on `go`; later turns: done. Keeps every request."""
+
+    def __init__(self, first="click 4 6\n", later='done "ok"'):
+        super().__init__()
+        self.go = asyncio.Event()
+        self.requests: list[str] = []
+        self.first, self.later = first, later
+
+    async def stream(self, messages, **kw):
+        self.requests.append(str(messages))
+        if len(self.requests) == 1:
+            yield self.first
+            await self.go.wait()
+            return
+        yield self.later
+
+
+def test_spoken_text_while_a_task_runs_steers_it_instead_of_busy(monkeypatch):
+    planner = SteerablePlanner()
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="find the cheapest flight to London", spoken=True)
+            await until(ws, "task.updated", title="find the cheapest flight to London")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await send(ws, "input.text.append", text="and sort it by price", spoken=True)
+            async with asyncio.timeout(3):
+                while not s.planning or "sort it by price" not in s.planning.task:
+                    await asyncio.sleep(0.01)
+            planner.go.set()
+            done = (await until(ws, "computer.commands"))["cmds"][0]
+            assert done["line"] == 'done "ok"'
+            await ack(ws, done)
+            await until(ws, "task.updated", state="done")
+            assert len(s.tasks.list()) == 1, "steered, not a second task"
+            assert "Then the user said: and sort it by price" in planner.requests[-1]
+
+    asyncio.run(run())
+
+
+def test_typed_text_while_a_task_runs_is_still_refused():
+    async def run():
+        async with client() as (ws, s):
+            s.job = asyncio.get_running_loop().create_future()  # a task owns the turn
+            with pytest.raises(ValueError, match="busy"):
+                await s.receive(json.dumps(dict(type="input.text.append", data=dict(text="scroll down"))))
+            s.job.cancel()
+
+    asyncio.run(run())
+
+
+def test_spoken_stop_stops_the_running_task(monkeypatch):
+    planner = SteerablePlanner()
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="find the cheapest flight to London", spoken=True)
+            await until(ws, "task.updated", title="find the cheapest flight to London")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await send(ws, "input.text.append", text="Stop.", spoken=True)
+            await until(ws, "task.updated", state="stopped")
+            assert s.job.done() and not s.spoken_queue
+
+    asyncio.run(run())
+
+
+def test_speech_the_planner_never_read_starts_the_next_task(monkeypatch):
+    # The first (and only) planner turn already says done when the user speaks.
+    planner = SteerablePlanner(first='done "opened"\n')
+    monkeypatch.setattr("openskydive.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="find the cheapest flight to London", spoken=True)
+            await until(ws, "task.updated", title="find the cheapest flight to London")
+            done = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(ws, "input.text.append", text="then search for London", spoken=True)
+            async with asyncio.timeout(3):
+                while not s.planning or not s.planning.unread_steer:
+                    await asyncio.sleep(0.01)
+            planner.go.set()
+            await ack(ws, done)
+            await until(ws, "task.updated", title="then search for London")
+
+    asyncio.run(run())
+
+
+def test_spoken_requests_wait_for_an_instant_command_then_start_together():
+    async def run():
+        async with client() as (ws, s):
+            gate = asyncio.Event()
+            s.job = asyncio.create_task(gate.wait())  # an instant command owns the turn
+            await send(ws, "input.text.append", text="open the downloads folder", spoken=True)
+            await send(ws, "input.text.append", text="and sort by date", spoken=True)
+            async with asyncio.timeout(3):
+                while len(s.spoken_queue) < 2:
+                    await asyncio.sleep(0.01)
+            gate.set()
+            await until(ws, "task.updated", title="open the downloads folder and sort by date")
+
+    asyncio.run(run())
+
+
+def test_spoken_flag_must_be_boolean():
+    async def run():
+        async with client() as (ws, s):
+            with pytest.raises(ValueError, match="spoken"):
+                await s.receive(json.dumps(dict(type="input.text.append", data=dict(text="hi", spoken="yes"))))
+
+    asyncio.run(run())

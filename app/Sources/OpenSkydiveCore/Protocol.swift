@@ -299,9 +299,12 @@ public struct InputNack: Codable, Equatable, Sendable {
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
-    public init(text: String, replay: Bool? = nil) {
+    /// Said to a hands-free listener: steers a running task instead of being refused as busy.
+    public var spoken: Bool?
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
         self.text = text
         self.replay = replay
+        self.spoken = spoken
     }
 }
 

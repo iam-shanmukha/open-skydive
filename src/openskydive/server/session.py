@@ -184,6 +184,11 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        # Hands-free voice (input.text.append with spoken): requests heard while
+        # the turn was busy with something that cannot take them (an instant
+        # command, a Live act), started in order once it is free.
+        self.spoken_queue: list[str] = []
+        self.spoken_drain = None
         self.display = 0
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
@@ -485,8 +490,12 @@ class Session:
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
-                if not isinstance(replay, bool):
-                    raise ValueError("invalid replay flag")
+                spoken = d.get("spoken", False)
+                if not isinstance(replay, bool) or not isinstance(spoken, bool):
+                    raise ValueError("invalid replay or spoken flag")
+                if spoken and not replay:
+                    await self.hear(d["text"])
+                    return
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
                 await self.start(d["text"], user=not replay)
@@ -736,6 +745,48 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t))
         return self.describe(t)
 
+    async def hear(self, text):
+        """Something the user said to a hands-free listener (input.text.append
+        with spoken). Unlike typed text it is never refused as busy: "stop"
+        stops the task, anything else steers the task the planner is running,
+        and otherwise waits for the turn to be free and starts as a new task."""
+        text = clean_transcript(text)
+        if not text:
+            return
+        if is_stop(text):
+            self.spoken_queue.clear()
+            await self.stop()
+            return
+        if self.guard_tripped():
+            return
+        if self.planning is not None and self.job is not None and not self.job.done():
+            self.planning.steer(text)
+            log(f"task {self.current} steered by speech")
+            return
+        self.spoken_queue.append(text)
+        if self.spoken_drain is None or self.spoken_drain.done():
+            self.spoken_drain = asyncio.create_task(self.drain_spoken())
+
+    async def drain_spoken(self):
+        """Start the queued spoken requests once the turn is free: together, as
+        one task, since the user said them one after another."""
+        try:
+            while self.spoken_queue:
+                while self.turn_busy():
+                    if self.planning is not None and self.job is not None and not self.job.done():
+                        for text in self.spoken_queue:
+                            self.planning.steer(text)
+                        self.spoken_queue.clear()
+                        return
+                    await asyncio.sleep(0.05)
+                text = " ".join(self.spoken_queue)
+                self.spoken_queue.clear()
+                if not self.guard_tripped():
+                    await self.start(text, user=True)
+        except Exception as exc:
+            self.spoken_queue.clear()
+            await self.emit("error", code="audio", message=f"Cannot start what you said: {str(exc)[:200]}")
+
     async def fresh(self):
         if self.fresh_after is not None:
             if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
@@ -788,6 +839,14 @@ class Session:
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+        unread = getattr(b, "unread_steer", None)
+        if unread and t.id not in self.stopped:
+            # Said while the task ran, but no planner request carried it
+            # before the task ended: it is the next request.
+            self.spoken_queue.extend(unread)
+            b.unread_steer = []
+            if self.spoken_drain is None or self.spoken_drain.done():
+                self.spoken_drain = asyncio.create_task(self.drain_spoken())
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1027,7 +1086,8 @@ class Session:
         if self.live is not None:
             self.live.cancel_tools()
         self.fresh_after = self.clock.now()
-        for job in (self.transcription, self.job):
+        self.spoken_queue.clear()
+        for job in (self.transcription, self.job, self.spoken_drain):
             if job and not job.done() and job != asyncio.current_task():
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
